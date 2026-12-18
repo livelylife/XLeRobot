@@ -71,6 +71,8 @@ class XLerobotConfig(RobotConfig):
     odom_child_frame_id: str = "base_link"
     odom_linear_deadband: float = 0.003  # m/s; suppresses tiny stationary wheel-velocity noise
     odom_angular_deadband_degps: float = 1.0  # deg/s; suppresses tiny stationary yaw-rate noise
+    odom_imu_yaw_weight: float = 0.85  # weight of JY61P yaw rate versus wheel yaw rate
+    odom_imu_yaw_angle_weight: float = 0.0  # optional pull toward JY61P yaw angle; 0 keeps gyro-rate fusion only
 
     # === 功能开关 (新增) ===
     # True = 启用, False = 禁用

@@ -97,7 +97,10 @@ class XLerobot(Robot):
             base_radius=self.config.base_radius,
             correction_degrees=self.config.base_correction_degrees,
         )
-        self.odom = OdomTracker()
+        self.odom = OdomTracker(
+            imu_yaw_weight=self.config.odom_imu_yaw_weight,
+            imu_yaw_angle_weight=self.config.odom_imu_yaw_angle_weight,
+        )
         self.last_base_command = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
         self.last_base_velocity_source = "wheel"
         self.cameras = make_cameras_from_configs(config.cameras)
@@ -348,7 +351,12 @@ class XLerobot(Robot):
     def reset_odometry(self, timestamp: float | None = None) -> None:
         self.odom.reset(timestamp)
 
-    def update_odometry(self, timestamp: float | None = None, observation: dict[str, Any] | None = None) -> dict[str, Any]:
+    def update_odometry(
+        self,
+        timestamp: float | None = None,
+        observation: dict[str, Any] | None = None,
+        imu: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         timestamp = time.time() if timestamp is None else timestamp
         if observation is None:
             observation = self.get_observation()
@@ -363,7 +371,7 @@ class XLerobot(Robot):
             linear_deadband=self.config.odom_linear_deadband,
             angular_deadband_degps=self.config.odom_angular_deadband_degps,
         )
-        self.odom.update(vx, vy, theta, timestamp)
+        self.odom.update(vx, vy, theta, timestamp, imu=imu)
         odom_msg = self.odom.as_odometry_dict(
             timestamp,
             vx,

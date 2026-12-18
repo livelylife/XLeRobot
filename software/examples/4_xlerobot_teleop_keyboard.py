@@ -13,6 +13,7 @@ sys.path.insert(0, "/home/wisx/workspace/lerobot/src")
 
 from lerobot.robots.xlerobot.xlerobot import XLerobot
 from lerobot.robots.xlerobot.config_xlerobot import XLerobotConfig
+from lerobot.robots.xlerobot.imu import JY61PSensor, detect_jy61p
 from lerobot.model.SO101Robot import SO101Kinematics
 
 
@@ -100,8 +101,10 @@ class SimpleTeleopArm:
         self.joint_positions = {j.replace(f"{prefix}_arm_", ""): initial_obs[f"{j}.pos"] for j in joint_map.values()}
         self.current_x, self.current_y, self.pitch = 0.1629, 0.1131, 0.0
         self.degree_step, self.xy_step = 1, 0.0021
-        self.target_positions = {k: 0.0 for k in self.joint_positions}
-        self.zero_pos = self.target_positions.copy()
+        # Hold the observed pose on startup. Zero is an explicit reset command.
+        self.target_positions = self.joint_positions.copy()
+        self.zero_pos = {k: 0.0 for k in self.joint_positions}
+        self.pitch = sum(self.target_positions[j] for j in ('shoulder_lift', 'elbow_flex', 'wrist_flex'))
 
     def move_to_zero_position(self, robot):
         self.target_positions = self.zero_pos.copy();
@@ -224,7 +227,170 @@ def print_robot_status(robot):
     print("=" * 80 + "\n")
 
 
-def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel"):
+def calibration_issues(name, saved, stored, current, is_position_motor):
+    issues = []
+    for field in ('id', 'homing_offset', 'range_min', 'range_max'):
+        if getattr(saved, field) != getattr(stored, field):
+            issues.append(f'{name}: 文件与舵机的 {field} 不一致，需要核对校准')
+    if is_position_motor:
+        low, high = saved.range_min, saved.range_max
+        if not 0 <= low < high <= 4095:
+            issues.append(f'{name}: 限位无效 [{low}, {high}]')
+        elif high - low < 32:
+            issues.append(f'{name}: 保存范围只有 {high-low} 个刻度 [{low}, {high}]，需要重新核对活动范围')
+        if not low <= current <= high:
+            issues.append(f'{name}: 当前位置 {current} 超出保存范围 [{low}, {high}]')
+    return issues
+
+
+def prepare_teleop_connection(robot):
+    """Connect/read first; reconstruct missing software metadata from device registers.
+
+    This does not sweep joints, establish new mechanical limits, or write EEPROM.
+    Hardware readiness is checked separately before any torque enable.
+    """
+    issues, recovered, snapshot = [], {}, {}
+    for bus in (robot.bus1, robot.bus2):
+        if bus is None:
+            continue
+        bus.connect()
+        stored = bus.read_calibration()
+        if not bus.calibration:
+            bus.calibration = stored
+            recovered.update(stored)
+        missing = set(bus.motors) - set(bus.calibration)
+        if missing:
+            raise RuntimeError(f'校准文件缺少关节 {sorted(missing)}；不会覆盖现有文件')
+        for name in bus.motors:
+            current = bus.read('Present_Position', name, normalize=False)
+            torque = bus.read('Torque_Enable', name, normalize=False)
+            mode = bus.read('Operating_Mode', name, normalize=False)
+            is_position_motor = name not in robot.base_motors
+            snapshot[name] = {'position_raw': current, 'torque_enabled': torque, 'mode': mode}
+            if torque:
+                issues.append(f'{name}: 已使能，请先退出其他控制程序')
+            expected_mode = 0 if is_position_motor else 1
+            if mode != expected_mode:
+                issues.append(f'{name}: 模式为 {mode}，预期 {expected_mode}，本次不会自动改写')
+            issues.extend(calibration_issues(name, bus.calibration[name], stored[name], current, is_position_motor))
+    if recovered:
+        if robot.calibration_fpath.exists():
+            raise RuntimeError(f'校准文件存在但未正确载入：{robot.calibration_fpath}；保留文件并停止')
+        robot.calibration.update(recovered)
+        robot._save_calibration()
+        print(f'已从舵机现有零偏/限位恢复软件校准登记：{robot.calibration_fpath}')
+        print('此恢复不代表已完成新的物理校准；保存范围异常会在启动时提示。')
+    return snapshot, issues
+
+
+def enable_at_current_pose(robot, snapshot):
+    # Seed every goal before enabling any actuator; never enable a stale goal of zero.
+    for bus in (robot.bus1, robot.bus2):
+        if bus is None:
+            continue
+        for name in bus.motors:
+            is_wheel = name in robot.base_motors
+            reg = 'Goal_Velocity' if is_wheel else 'Goal_Position'
+            target = 0 if is_wheel else bus.read('Present_Position', name, normalize=False)
+            if not is_wheel and abs(target - snapshot[name]['position_raw']) > 3:
+                raise RuntimeError(f'{name}: 检查后位置发生变化，请坐稳/固定机械臂后重试')
+            bus.write(reg, name, target, normalize=False)
+            if bus.read(reg, name, normalize=False) != target:
+                raise RuntimeError(f'{name}: 启动目标读回不一致')
+    for bus in (robot.bus1, robot.bus2):
+        if bus is not None:
+            bus.enable_torque()
+
+
+def startup_blockers(issues):
+    # The operator explicitly requested manual testing despite stored range warnings.
+    # Keep configuration mismatches, invalid ranges, modes and existing controllers distinct.
+    return [issue for issue in issues
+            if '超出保存范围' not in issue and '保存范围只有' not in issue]
+
+
+"""Shutdown helper for this Feetech STS3215 teleop setup; never enables motors."""
+
+
+def shutdown_robot(robot):
+    """Attempt every motor, verify torque registers, and close every port.
+
+    A servo error in a valid reply is preserved as a diagnostic. It must not
+    prevent remaining motors from being disabled or replace the original error.
+    """
+    report = {'motors': [], 'diagnostics': [], 'ports_closed': True}
+    try:
+        robot.stop_base()
+    except Exception as exc:
+        report['diagnostics'].append(f'底盘停止命令: {exc}')
+
+    buses = [bus for bus in (robot.bus1, robot.bus2)
+             if bus is not None and bus.is_connected]
+
+    def disable(bus, name, row):
+        try:
+            bus.write('Torque_Enable', name, 0, normalize=False, num_retry=1)
+        except Exception as exc:
+            row['diagnostics'].append(f'关闭回报: {exc}')
+
+    def verify(bus, motor, row):
+        try:
+            # STS3215 Torque_Enable is one byte at address 40. The SDK exposes
+            # both communication success and servo fault bits without throwing.
+            if motor.model != 'sts3215':
+                raise RuntimeError(f'未支持的读回型号: {motor.model}')
+            value, comm, error = bus.packet_handler.read1ByteTxRx(bus.port_handler, motor.id, 40)
+            row.update(torque_raw=int(value) if comm == 0 else None,
+                       read_comm=int(comm), servo_error=int(error))
+            if comm != 0:
+                row['diagnostics'].append(f'力矩读回通信失败: {comm}')
+            if error:
+                row['diagnostics'].append(f'力矩读回仍带舵机错误标志: {error}')
+            row['confirmed_off'] = comm == 0 and value == 0
+        except Exception as exc:
+            row['confirmed_off'] = False
+            row['diagnostics'].append(f'力矩读回失败: {exc}')
+
+    pending = []
+    try:
+        # Finish all off requests before verification/retries of individual IDs.
+        for bus in buses:
+            try:
+                bus.port_handler.clearPort()
+                bus.port_handler.is_using = False
+            except Exception as exc:
+                report['diagnostics'].append(f'清理串口缓冲: {exc}')
+            for name, motor in bus.motors.items():
+                row = {'name': name, 'id': motor.id, 'confirmed_off': False, 'diagnostics': []}
+                report['motors'].append(row)
+                pending.append((bus, name, motor, row))
+                disable(bus, name, row)
+        for bus, name, motor, row in pending:
+            verify(bus, motor, row)
+            if not row['confirmed_off']:
+                disable(bus, name, row)
+                verify(bus, motor, row)
+    finally:
+        for bus in buses:
+            try:
+                bus.port_handler.closePort()
+                if bus.is_connected:
+                    raise RuntimeError('关闭后串口仍显示连接')
+            except Exception as exc:
+                report['ports_closed'] = False
+                report['diagnostics'].append(f'关闭串口失败: {exc}')
+        for camera in getattr(robot, 'cameras', {}).values():
+            try:
+                camera.disconnect()
+            except Exception as exc:
+                report['diagnostics'].append(f'关闭摄像头失败: {exc}')
+    report['all_torque_off'] = bool(report['motors']) and all(
+        row['confirmed_off'] for row in report['motors'])
+    return report
+
+
+def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel", check_only=False,
+         imu_port="auto", imu_baud=115200):
     FPS = 20
     robot_config = XLerobotConfig(
         id=robot_id or "my_xlerobot_lab",
@@ -236,27 +402,43 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel"):
         enable_base=True,
     )
 
-    print("正在连接机器人 (可选择性连接)...")
-    try:
-        robot = XLerobot(robot_config)
-        robot.connect(calibrate=False)
-        print(f"✅ 连接成功！port1={robot.config.port1} port2={robot.config.port2}")
-        print_robot_status(robot)
-    except Exception as e:
-        print(f"❌ 连接失败: {e}")
-        return
-
+    print("正在连接机器人并检查校准 (尚未使能)...")
+    robot = None
     keyboard = None
     odom_file = None
     odom_samples = 0
+    imu_sensor = None
+    enable_attempted = False
     try:
-        keyboard = SSHKeyboard()
-        keyboard.connect()
-
+        robot = XLerobot(robot_config)
+        snapshot, issues = prepare_teleop_connection(robot)
         obs = robot.get_observation()
+        print(f'✅ get_observation() 成功，读到 {len(obs)} 个观测字段；软件校准已登记。')
+        if issues:
+            print('校准/状态检查结果：')
+            for issue in issues:
+                print(f'  - {issue}')
+        blockers = startup_blockers(issues)
+        if check_only:
+            print(json.dumps({'check_only': True, 'observation_ok': True,
+                'calibration_file': str(robot.calibration_fpath), 'motion_ready': not issues,
+                'startup_allowed': not blockers,
+                'issues': issues, 'raw_snapshot': snapshot}, ensure_ascii=False))
+            return 0
+        if blockers:
+            print('连接/配置仍有错误，尚未使能：' + '；'.join(blockers))
+            return 2
+        if issues:
+            print('上述保存范围仅作提示，按操作者要求继续进入键盘控制。')
+        # Verify the terminal and construct controllers before enabling actuators.
+        keyboard = SSHKeyboard()
         if robot_config.enable_left_arm: left_arm = SimpleTeleopArm(SO101Kinematics(), LEFT_JOINT_MAP, obs, "left")
         if robot_config.enable_right_arm: right_arm = SimpleTeleopArm(SO101Kinematics(), RIGHT_JOINT_MAP, obs, "right")
         if robot_config.enable_head: head_control = SimpleHeadControl(obs)
+        enable_attempted = True
+        enable_at_current_pose(robot, snapshot)
+        keyboard.connect()
+        print_robot_status(robot)
 
         odom_period = 1.0 / odom_hz if odom_hz and odom_hz > 0 else None
         next_odom_time = time.time()
@@ -267,6 +449,28 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel"):
             odom_file = odom_path.open("w", encoding="utf-8")
             robot.reset_odometry()
             print(f"🧭 Odom logging enabled: {odom_path} ({odom_hz:.1f} Hz, source={odom_source})")
+            if str(imu_port).strip().lower() in ("none", "off", "disabled", "false", "0"):
+                print("🧭 IMU disabled; wheel-only odometry")
+            else:
+                try:
+                    detection = detect_jy61p(
+                        imu_port,
+                        exclude_ports=(robot.config.port1, robot.config.port2),
+                        baudrate=imu_baud,
+                    )
+                except Exception as exc:
+                    detection = None
+                    print(f"⚠️ JY61P detection failed: {exc}")
+                if detection is None:
+                    print("🧭 JY61P not detected; wheel-only odometry")
+                else:
+                    try:
+                        imu_sensor = JY61PSensor(detection["port"], detection["baudrate"])
+                        imu_sensor.start()
+                        print(f"🧭 JY61P detected on {imu_sensor.port} @ {imu_sensor.baudrate} bps; IMU yaw correction enabled")
+                    except Exception as exc:
+                        imu_sensor = None
+                        print(f"⚠️ JY61P failed to start: {exc}; wheel-only odometry")
 
         print("🎮 控制已启动 (按 'b' 退出)...")
         while True:
@@ -317,7 +521,8 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel"):
                     robot.last_base_velocity_source = "command"
                 else:
                     obs = robot.get_observation()
-                odom_msg = robot.update_odometry(timestamp=now, observation=obs)
+                imu_sample = imu_sensor.latest() if imu_sensor is not None else None
+                odom_msg = robot.update_odometry(timestamp=now, observation=obs, imu=imu_sample)
                 odom_msg["metadata"].update(
                     {
                         "command": {
@@ -336,21 +541,57 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel"):
 
             time.sleep(1.0 / FPS)
 
+    except KeyboardInterrupt:
+        print('收到中断，正在退出。')
+        return 0
+    except Exception as exc:
+        print(f'启动/控制失败：{exc}')
+        return 1
     finally:
         print("正在断开连接...")
-        if odom_file is not None:
-            odom_file.flush()
-            odom_file.close()
-            print(f"🧭 Odom saved: {odom_samples} samples")
-        robot.disconnect()
-        if keyboard is not None:
-            keyboard.disconnect()
-        print("已安全断开。")
+        cleanup = None
+        try:
+            if odom_file is not None:
+                try:
+                    odom_file.flush()
+                finally:
+                    odom_file.close()
+                print(f"🧭 Odom saved: {odom_samples} samples")
+        finally:
+            if imu_sensor is not None:
+                try:
+                    imu_sensor.close()
+                except Exception as exc:
+                    print(f"关闭 IMU 失败: {exc}")
+            try:
+                if robot is not None:
+                    if enable_attempted:
+                        cleanup = shutdown_robot(robot)
+                        print("退出检查: " + json.dumps(cleanup, ensure_ascii=False))
+                    else:
+                        # Preflight/check-only path: never writes torque or EEPROM.
+                        for bus in (robot.bus1, robot.bus2):
+                            if bus is not None and bus.is_connected:
+                                try:
+                                    bus.port_handler.closePort()
+                                except Exception as exc:
+                                    print(f"关闭串口失败: {exc}")
+            finally:
+                if keyboard is not None:
+                    keyboard.disconnect()
+        if cleanup is not None:
+            if cleanup['all_torque_off'] and cleanup['ports_closed']:
+                print("已逐个确认全部舵机力矩关闭，串口已关闭。")
+            else:
+                print("退出检查不完整：部分舵机未确认关闭，请查看上面的具体结果。")
+        else:
+            print("已安全断开。")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--robot_id", type=str)
+    parser.add_argument('--check-only', action='store_true', help='Read calibration and observations without enabling motors')
     parser.add_argument("--odom-log-dir", type=str, default=None, help="Directory for JSONL odometry logs")
     parser.add_argument("--odom-hz", type=float, default=20.0, help="Odometry logging frequency; set <=0 to disable")
     parser.add_argument(
@@ -359,5 +600,14 @@ if __name__ == "__main__":
         default="wheel",
         help="Use wheel feedback or command velocity for odom integration",
     )
+    parser.add_argument(
+        "--imu-port",
+        type=str,
+        default="auto",
+        help="JY61P serial port; 'auto' auto-detects, 'none' disables IMU fusion",
+    )
+    parser.add_argument("--imu-baud", type=int, default=115200, help="JY61P baud rate (default 115200)")
     args = parser.parse_args()
-    main(args.robot_id, odom_log_dir=args.odom_log_dir, odom_hz=args.odom_hz, odom_source=args.odom_source)
+    raise SystemExit(main(args.robot_id, odom_log_dir=args.odom_log_dir, odom_hz=args.odom_hz,
+                         odom_source=args.odom_source, check_only=args.check_only,
+                         imu_port=args.imu_port, imu_baud=args.imu_baud))
