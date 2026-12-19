@@ -17,6 +17,50 @@ from lerobot.robots.xlerobot.imu import JY61PSensor, detect_jy61p
 from lerobot.model.SO101Robot import SO101Kinematics
 
 
+# Base teleop speed gears.  Gear 1 is the previous default; 0 is slower; 4-5 are faster.
+SPEED_GEARS = [
+    (0.03, 10.0),  # gear 0
+    (0.05, 20.0),  # gear 1 (default)
+    (0.08, 30.0),  # gear 2
+    (0.12, 40.0),  # gear 3
+    (0.16, 50.0),  # gear 4
+    (0.20, 60.0),  # gear 5
+]
+SPEED_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "teleop_speed.json"
+DEFAULT_SPEED_GEAR = 1
+
+
+def speed_gear_line(index):
+    linear, angular = SPEED_GEARS[index]
+    return f"速度档位{index}：线速度 {linear:.2f} m/s，角速度 {angular:.0f} °/s"
+
+
+def load_speed_gear(path=SPEED_CONFIG_PATH):
+    """Return the persisted gear index, falling back to gear 1."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        gear = int(data.get("gear", DEFAULT_SPEED_GEAR))
+    except FileNotFoundError:
+        return DEFAULT_SPEED_GEAR
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"⚠️ 读取速度档位配置失败，使用{DEFAULT_SPEED_GEAR}档: {exc}")
+        return DEFAULT_SPEED_GEAR
+    if not 0 <= gear < len(SPEED_GEARS):
+        print(f"⚠️ 速度档位配置 {gear} 超出范围，使用{DEFAULT_SPEED_GEAR}档")
+        return DEFAULT_SPEED_GEAR
+    return gear
+
+
+def save_speed_gear(path, index):
+    """Persist the selected gear so the next startup uses it."""
+    linear, angular = SPEED_GEARS[index]
+    payload = {"gear": index, "linear_speed_mps": linear, "angular_speed_degps": angular}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+
+
 # === SSH 键盘监听类 (支持长按) ===
 class SSHKeyboard:
     def __init__(self):
@@ -216,8 +260,8 @@ def print_robot_status(robot):
         print(f"    u: 逆时针旋转 (Rotate CCW)")
         print(f"    o: 顺时针旋转 (Rotate CW)")
         print("   Speed Control:")
-        print(f"    n: 加速 (Speed Up)")
-        print(f"    m: 减速 (Speed Down)")
+        print(f"    n: 加速 (Speed Up, 档位+1)")
+        print(f"    m: 减速 (Speed Down, 档位-1)")
         print("   Special Functions:")
         print(f"    b: 停止并退出 (Quit)")
 
@@ -442,6 +486,11 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel", ch
 
         odom_period = 1.0 / odom_hz if odom_hz and odom_hz > 0 else None
         next_odom_time = time.time()
+        gear_index = load_speed_gear(SPEED_CONFIG_PATH)
+        previous_keys = set()
+        last_gear_key_time = 0.0
+        base_comm_failures = 0
+        BASE_COMM_FAIL_LIMIT = 10
         if odom_period is not None:
             log_dir = Path(odom_log_dir) if odom_log_dir else Path(__file__).resolve().parents[1] / "outputs" / "odom"
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -473,12 +522,37 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel", ch
                         print(f"⚠️ JY61P failed to start: {exc}; wheel-only odometry")
 
         print("🎮 控制已启动 (按 'b' 退出)...")
+        print(speed_gear_line(gear_index), flush=True)
+        try:
+            save_speed_gear(SPEED_CONFIG_PATH, gear_index)
+        except Exception as exc:
+            print(f"⚠️ 速度档位配置写入失败: {exc}")
         while True:
             pressed_keys = keyboard.get_pressed_keys()
 
             if robot.teleop_keys['quit'] in pressed_keys:
                 print("退出程序...")
                 break
+
+            # n/m change the speed gear.  Debounce auto-repeat so one hold/press
+            # does not flood the terminal or write the config file repeatedly.
+            direction = 0
+            if 'n' in pressed_keys and 'n' not in previous_keys:
+                direction = 1
+            elif 'm' in pressed_keys and 'm' not in previous_keys:
+                direction = -1
+            now = time.time()
+            if direction and now - last_gear_key_time >= 0.25:
+                last_gear_key_time = now
+                new_index = max(0, min(len(SPEED_GEARS) - 1, gear_index + direction))
+                if new_index != gear_index:
+                    gear_index = new_index
+                    try:
+                        save_speed_gear(SPEED_CONFIG_PATH, gear_index)
+                    except Exception as exc:
+                        print(f"⚠️ 速度档位配置写入失败: {exc}")
+                print(speed_gear_line(gear_index), flush=True)
+            previous_keys = set(pressed_keys)
 
             action = {}
             if robot.config.enable_left_arm or robot.config.enable_head:
@@ -499,7 +573,7 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel", ch
 
             if robot.config.enable_base:
                 vx, vy, omega = 0.0, 0.0, 0.0
-                speed, rot_speed = 0.05, 20
+                speed, rot_speed = SPEED_GEARS[gear_index]
                 if 'i' in pressed_keys: vx += speed
                 if 'k' in pressed_keys: vx -= speed
                 if 'j' in pressed_keys: vy += speed
@@ -521,6 +595,17 @@ def main(robot_id=None, odom_log_dir=None, odom_hz=20.0, odom_source="wheel", ch
                     robot.last_base_velocity_source = "command"
                 else:
                     obs = robot.get_observation()
+                    if getattr(robot, "last_base_velocity_source", None) == "command_fallback":
+                        base_comm_failures += 1
+                        if base_comm_failures >= BASE_COMM_FAIL_LIMIT:
+                            print("❌ 底盘舵机总线连续通信失败，已停止控制。请检查电池电压/电源开关和舵机总线接线后再重启。", flush=True)
+                            try:
+                                robot.send_action({"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0})
+                            except Exception:
+                                pass
+                            break
+                    else:
+                        base_comm_failures = 0
                 imu_sample = imu_sensor.latest() if imu_sensor is not None else None
                 odom_msg = robot.update_odometry(timestamp=now, observation=obs, imu=imu_sample)
                 odom_msg["metadata"].update(

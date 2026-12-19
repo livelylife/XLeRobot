@@ -64,14 +64,18 @@ class XLerobotConfig(RobotConfig):
     )
 
     # 3-wheel omni base parameters
-    wheel_radius: float = 0.05  # Wheel radius in meters
-    base_radius: float = 0.125  # Distance from robot center to each wheel in meters
+    wheel_radius: float = 0.04963  # FAST-LIO teleop calibration 2026-12-19 (current radius x1.01)
+    base_radius: float = 0.12513  # Kept: rotation fit is speed-dependent under wheel slip
     base_correction_degrees: float = -175.0  # Empirical command-frame correction used by the base kinematics
     odom_frame_id: str = "odom"
     odom_child_frame_id: str = "base_link"
     odom_linear_deadband: float = 0.003  # m/s; suppresses tiny stationary wheel-velocity noise
     odom_angular_deadband_degps: float = 1.0  # deg/s; suppresses tiny stationary yaw-rate noise
-    odom_imu_yaw_weight: float = 0.85  # weight of JY61P yaw rate versus wheel yaw rate
+    odom_imu_yaw_weight: float = 1.0  # FAST-LIO teleop calibration: wheel yaw is unreliable under slip
+    odom_imu_slip_yaw_weight: float = 1.0  # calibrated slip-mode IMU weight (kept equal to normal weight)
+    odom_imu_yaw_scale: float = 1.035  # FAST-LIO teleop calibrated JY61P projected yaw-rate scale
+    odom_imu_motion_bias_gain: float = 0.005  # calibrated slow bias tracking rate (default was 0.02)
+    odom_imu_motion_bias_gate_degps: float = 1.5  # only learn motion bias when wheel and IMU agree
     odom_imu_yaw_angle_weight: float = 0.0  # optional pull toward JY61P yaw angle; 0 keeps gyro-rate fusion only
 
     # === 功能开关 (新增) ===

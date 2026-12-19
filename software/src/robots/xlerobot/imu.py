@@ -19,6 +19,7 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Iterable, Sequence
 
 DEFAULT_JY61P_BAUD = 115200
@@ -187,9 +188,16 @@ def detect_jy61p(
 class JY61PSensor:
     """Background reader that publishes the latest JY61P sample."""
 
-    def __init__(self, port: str, baudrate: int = DEFAULT_JY61P_BAUD) -> None:
+    def __init__(
+        self,
+        port: str,
+        baudrate: int = DEFAULT_JY61P_BAUD,
+        yaw_rate_filter_alpha: float = 0.15,
+        median_window: int = 3,
+    ) -> None:
         self.port = port
         self.baudrate = baudrate
+        self.yaw_rate_filter_alpha = max(0.01, min(1.0, float(yaw_rate_filter_alpha)))
         self._serial_port = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
@@ -202,6 +210,9 @@ class JY61PSensor:
         self._gravity: tuple[float, float, float] | None = None
         self._yaw_rate_degps = 0.0
         self._yaw_rate_ready = False
+        self._projected_history: deque[float] = deque(maxlen=max(1, int(median_window)))
+        self._yaw_rate_noise_sq = 0.0
+        self._yaw_rate_noise_ready = False
         self._last_frame_time: float | None = None
         self._last_sample: dict[str, Any] | None = None
         self._last_error: str | None = None
@@ -276,10 +287,21 @@ class JY61PSensor:
                     ux, uy, uz = self._gravity
                     # Yaw rate around world vertical, independent of mounting roll/pitch.
                     projected = gx * ux + gy * uy + gz * uz
+                    self._projected_history.append(projected)
+                    ordered = sorted(self._projected_history)
+                    median_value = ordered[len(ordered) // 2]
                     if self._yaw_rate_ready:
-                        self._yaw_rate_degps = 0.6 * self._yaw_rate_degps + 0.4 * projected
+                        old_rate = self._yaw_rate_degps
+                        alpha = self.yaw_rate_filter_alpha
+                        self._yaw_rate_degps = (1.0 - alpha) * old_rate + alpha * median_value
+                        residual = median_value - self._yaw_rate_degps
+                        if self._yaw_rate_noise_ready:
+                            self._yaw_rate_noise_sq = 0.95 * self._yaw_rate_noise_sq + 0.05 * residual * residual
+                        else:
+                            self._yaw_rate_noise_sq = residual * residual
+                            self._yaw_rate_noise_ready = True
                     else:
-                        self._yaw_rate_degps = projected
+                        self._yaw_rate_degps = median_value
                         self._yaw_rate_ready = True
                 self._last_frame_time = frame["timestamp"]
 
@@ -296,6 +318,7 @@ class JY61PSensor:
                     "pitch_deg": float(self._angle[1]),
                     "yaw_deg": float(self._angle[2]),
                     "yaw_rate_degps": float(self._yaw_rate_degps),
+                    "yaw_rate_noise_degps": math.sqrt(max(0.0, self._yaw_rate_noise_sq)),
                     "gravity": self._gravity,
                     "frames": dict(self._counts),
                 }

@@ -99,6 +99,10 @@ class XLerobot(Robot):
         )
         self.odom = OdomTracker(
             imu_yaw_weight=self.config.odom_imu_yaw_weight,
+            imu_yaw_scale=self.config.odom_imu_yaw_scale,
+            imu_slip_yaw_weight=self.config.odom_imu_slip_yaw_weight,
+            imu_motion_bias_gain=self.config.odom_imu_motion_bias_gain,
+            imu_motion_bias_gate_degps=self.config.odom_imu_motion_bias_gate_degps,
             imu_yaw_angle_weight=self.config.odom_imu_yaw_angle_weight,
         )
         self.last_base_command = {"x.vel": 0.0, "y.vel": 0.0, "theta.vel": 0.0}
@@ -371,7 +375,7 @@ class XLerobot(Robot):
             linear_deadband=self.config.odom_linear_deadband,
             angular_deadband_degps=self.config.odom_angular_deadband_degps,
         )
-        self.odom.update(vx, vy, theta, timestamp, imu=imu)
+        self.odom.update(vx, vy, theta, timestamp, imu=imu, raw_omega_degps=raw_theta)
         odom_msg = self.odom.as_odometry_dict(
             timestamp,
             vx,

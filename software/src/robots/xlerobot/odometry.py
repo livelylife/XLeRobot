@@ -116,14 +116,24 @@ class OdomTracker:
     # Optional IMU heading fusion (JY61P). Without an IMU sample the tracker
     # behaves as wheel-only odometry.
     imu_yaw_weight: float = 0.85  # weight of IMU yaw rate vs wheel yaw rate
+    imu_yaw_scale: float = 1.0  # calibrated multiplier for the projected gyro yaw rate
     imu_yaw_angle_weight: float = 0.0  # optional slow pull toward IMU fused yaw; 0 disables (6-axis yaw drifts)
     imu_stationary_gate_degps: float = 0.8  # treat tiny yaw rate as noise when stationary
-    imu_bias_calibration_samples: int = 5
+    imu_bias_calibration_samples: int = 10
     imu_bias_calibration_gate_degps: float = 2.0
     imu_bias_adapt_rate: float = 0.02
+    imu_motion_bias_gain: float = 0.02  # slow gyro-bias tracking against wheel yaw while moving
+    imu_motion_bias_gate_degps: float = 1.5  # only learn bias when wheel/IMU agree
+    imu_motion_bias_innovation_alpha: float = 0.25  # low-pass smoothing for bias innovation
     imu_slip_threshold_degps: float = 10.0  # wheel/IMU disagreement => trust IMU more
     imu_slip_yaw_weight: float = 0.97
+    straight_anomaly_gate: bool = False  # disable: LIO confirmed large IMU yaw during slip is real
+    imu_straight_anomaly_wheel_max_degps: float = 6.0  # wheel yaw small => straight travel
+    imu_straight_anomaly_imu_min_degps: float = 3.0
+    imu_straight_anomaly_disagreement_degps: float = 3.0
     imu_max_sample_age_s: float = 0.5
+    imu_accel_norm_min_g: float = 0.5  # reject corrupted accelerometer samples
+    imu_accel_norm_max_g: float = 1.5
 
     imu_initialized: bool = False
     imu_yaw_offset_deg: float = 0.0
@@ -132,6 +142,7 @@ class OdomTracker:
     imu_bias_dps: float = 0.0
     imu_bias_samples: list[float] = field(default_factory=list)
     imu_bias_calibrated: bool = False
+    imu_bias_innovation_lpf: float = 0.0
     last_imu_info: dict[str, Any] = field(default_factory=dict)
 
     def reset(self, timestamp: float | None = None) -> None:
@@ -147,6 +158,7 @@ class OdomTracker:
         self.imu_bias_dps = 0.0
         self.imu_bias_samples.clear()
         self.imu_bias_calibrated = False
+        self.imu_bias_innovation_lpf = 0.0
         self.last_imu_info = {"enabled": False, "active": False}
 
     def update(
@@ -156,6 +168,7 @@ class OdomTracker:
         omega_degps: float,
         timestamp: float | None = None,
         imu: dict[str, Any] | None = None,
+        raw_omega_degps: float | None = None,
     ) -> None:
         now = time_now() if timestamp is None else timestamp
         if self.last_time is None:
@@ -174,6 +187,13 @@ class OdomTracker:
         wheel_stationary = (
             abs(vx) < 1e-12 and abs(vy) < 1e-12 and abs(omega_degps) < 1e-12
         )
+        # While moving, use the raw wheel yaw rate for fusion so sub-deadband
+        # rotation is not discarded; deadband remains for stationary noise.
+        wheel_yaw_degps = (
+            float(raw_omega_degps)
+            if raw_omega_degps is not None and not wheel_stationary
+            else omega_degps
+        )
         fused_omega_degps = omega_degps
         imu_info: dict[str, Any] = {
             "enabled": imu is not None,
@@ -184,6 +204,9 @@ class OdomTracker:
         imu_angle_ready = False
         imu_weight = 0.0
         angle_correction_deg = 0.0
+        slip_detected = False
+        zupt = False
+        imu_straight_anomaly = False
 
         if imu is not None:
             fresh = True
@@ -191,6 +214,13 @@ class OdomTracker:
             if sample_ts is not None:
                 try:
                     fresh = abs(now - float(sample_ts)) <= self.imu_max_sample_age_s
+                except (TypeError, ValueError):
+                    fresh = False
+            if fresh and imu.get("accel_g") is not None:
+                try:
+                    ax, ay, az = (float(v) for v in imu["accel_g"])
+                    accel_norm = math.sqrt(ax * ax + ay * ay + az * az)
+                    fresh = self.imu_accel_norm_min_g <= accel_norm <= self.imu_accel_norm_max_g
                 except (TypeError, ValueError):
                     fresh = False
             yaw_deg = imu.get("yaw_deg")
@@ -202,6 +232,7 @@ class OdomTracker:
                     port=imu.get("port"),
                     yaw_deg=yaw_deg,
                     yaw_rate_degps=yaw_rate_raw,
+                    yaw_rate_noise_degps=imu.get("yaw_rate_noise_degps"),
                 )
                 if not self.imu_initialized:
                     # Align the sensor absolute yaw with the current odom yaw.
@@ -223,7 +254,13 @@ class OdomTracker:
                     ):
                         self.imu_bias_samples.append(yaw_rate_raw)
                         if len(self.imu_bias_samples) >= self.imu_bias_calibration_samples:
-                            self.imu_bias_dps = sum(self.imu_bias_samples) / len(self.imu_bias_samples)
+                            samples = sorted(self.imu_bias_samples)
+                            mid = len(samples) // 2
+                            self.imu_bias_dps = (
+                                samples[mid]
+                                if len(samples) % 2
+                                else 0.5 * (samples[mid - 1] + samples[mid])
+                            )
                             self.imu_bias_calibrated = True
                 elif (
                     wheel_stationary
@@ -231,26 +268,68 @@ class OdomTracker:
                 ):
                     # Slowly track gyro bias while the robot is at rest.
                     self.imu_bias_dps += self.imu_bias_adapt_rate * (yaw_rate_raw - self.imu_bias_dps)
+                elif not wheel_stationary and raw_omega_degps is not None:
+                    wheel_ref = float(raw_omega_degps)
+                    corrected_imu = yaw_rate_raw - self.imu_bias_dps
+                    discrepancy = corrected_imu - wheel_ref
+                    if abs(discrepancy) <= self.imu_motion_bias_gate_degps:
+                        # While moving, wheel yaw is a drift reference for the gyro bias
+                        # (gated off when the two disagree strongly, i.e. wheel slip).
+                        clamped = max(
+                            -self.imu_motion_bias_gate_degps,
+                            min(self.imu_motion_bias_gate_degps, discrepancy),
+                        )
+                        alpha = self.imu_motion_bias_innovation_alpha
+                        self.imu_bias_innovation_lpf = (
+                            (1.0 - alpha) * self.imu_bias_innovation_lpf + alpha * clamped
+                        )
+                        self.imu_bias_dps += (
+                            self.imu_motion_bias_gain * self.imu_bias_innovation_lpf
+                        )
+                    else:
+                        self.imu_bias_innovation_lpf *= 0.9
                 imu_info["bias_calibrated"] = self.imu_bias_calibrated
                 imu_info["bias_dps"] = self.imu_bias_dps
+                imu_info["imu_yaw_scale"] = self.imu_yaw_scale
+                imu_info["bias_innovation_degps"] = self.imu_bias_innovation_lpf
 
                 if self.imu_bias_calibrated:
-                    imu_rate = yaw_rate_raw - self.imu_bias_dps
+                    imu_rate = (yaw_rate_raw - self.imu_bias_dps) * self.imu_yaw_scale
                     if wheel_stationary and abs(imu_rate) <= self.imu_stationary_gate_degps:
                         fused_omega_degps = 0.0
                         imu_weight = 0.0
+                        zupt = True
+                    elif (
+                        self.straight_anomaly_gate
+                        and abs(wheel_yaw_degps) <= self.imu_straight_anomaly_wheel_max_degps
+                        and abs(imu_rate) >= self.imu_straight_anomaly_imu_min_degps
+                        and abs(imu_rate - wheel_yaw_degps) >= self.imu_straight_anomaly_disagreement_degps
+                    ):
+                        # Straight-travel safeguard: the JY61P occasionally shows a
+                        # large motion-induced yaw signal while the wheel encoders
+                        # (and user command) indicate straight driving.  Fall back
+                        # to the wheel yaw estimate for this step instead of letting
+                        # that spurious signal steer the robot.
+                        fused_omega_degps = omega_degps
+                        imu_weight = 0.0
+                        imu_straight_anomaly = True
                     else:
-                        discrepancy = abs(imu_rate - omega_degps)
+                        discrepancy = abs(imu_rate - wheel_yaw_degps)
+                        slip_detected = discrepancy > self.imu_slip_threshold_degps
                         imu_weight = (
                             self.imu_slip_yaw_weight
-                            if discrepancy > self.imu_slip_threshold_degps
+                            if slip_detected
                             else self.imu_yaw_weight
                         )
                         fused_omega_degps = (
-                            imu_weight * imu_rate + (1.0 - imu_weight) * omega_degps
+                            imu_weight * imu_rate + (1.0 - imu_weight) * wheel_yaw_degps
                         )
                 imu_info["fused_yaw_rate_degps"] = fused_omega_degps
                 imu_info["imu_weight"] = imu_weight
+                imu_info["slip_detected"] = slip_detected
+                imu_info["zupt"] = zupt
+                imu_info["imu_straight_anomaly"] = imu_straight_anomaly
+                imu_info["wheel_yaw_degps"] = wheel_yaw_degps
 
         old_theta = self.theta
         theta_after_rate = normalize_angle(

@@ -1,0 +1,5 @@
+{
+  "gear": 5,
+  "linear_speed_mps": 0.2,
+  "angular_speed_degps": 60.0
+}
